@@ -114,11 +114,33 @@ fn processes() -> Vec<String> {
         .collect()
 }
 
+/// Standard base64 of `bytes`.
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { ABC[((n >> (18 - 6 * i)) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// A PowerShell expression for the string `text`, carried as base64 data so
+/// no character of it (quotes, typographic quotes, `$`) is read as script.
+fn ps_string(text: &str) -> String {
+    format!("[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}'))", base64(text.as_bytes()))
+}
+
 /// Runs `script` in an elevated PowerShell (one UAC prompt) and waits for it.
+/// The script travels as `-EncodedCommand` (base64 of UTF-16LE), so nothing
+/// in it can close the quoted argument list around it.
 fn elevated_powershell(script: &str) -> Result<()> {
-    let inner = script.replace('\'', "''");
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64(&utf16);
     let outer = format!(
-        "$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-NonInteractive','-Command','{inner}'; exit $p.ExitCode"
+        "$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'; exit $p.ExitCode"
     );
     let status = command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &outer])
@@ -751,16 +773,35 @@ fn same_dir(a: &str, b: &str) -> bool {
 /// profile, AppData, Windows, Program Files and where downloads land, each
 /// also resolved (junctions, short names) when it exists.
 fn protected_dirs() -> Vec<String> {
-    let mut dirs: Vec<String> = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "SystemRoot", "PUBLIC", "TEMP"]
+    let mut dirs: Vec<String> = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "SystemRoot", "PUBLIC", "TEMP", "OneDrive"]
         .iter()
         .filter_map(|v| std::env::var(v).ok())
         .collect();
     if let Ok(home) = std::env::var("USERPROFILE") {
         dirs.extend(["Desktop", "Documents", "Downloads"].map(|d| format!("{home}\\{d}")));
     }
+    dirs.extend(known_folders());
     let resolved: Vec<String> = dirs.iter().filter_map(|d| fs::canonicalize(d).ok()).map(|c| c.to_string_lossy().into_owned()).collect();
     dirs.extend(resolved);
     dirs
+}
+
+/// Where Windows keeps the user's Desktop, Documents, Pictures, Music,
+/// Videos and Downloads now: each can be moved (e.g. to `D:\Downloads`)
+/// without a link at its old place. Asked of Windows itself (the shell's
+/// known folders), one per line.
+fn known_folders() -> Vec<String> {
+    // No double quotes: they would need escaping on the command line.
+    let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                  foreach ($f in 'Desktop','MyDocuments','MyPictures','MyMusic','MyVideos') { [Environment]::GetFolderPath($f) }; \
+                  try { (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path } catch {}";
+    run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script])
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Characters Defender reads as wildcards (`*`, `?`) or variables (`%`) in
@@ -968,12 +1009,13 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 Ok(target) => target,
                 Err(reason) => bail!("Not changing a Defender exclusion for {}: {reason}.", dir.display()),
             };
-            let quoted = target.replace('\'', "''");
+            // The folder travels as data, never as script source.
+            let path = ps_string(&target);
             if id == "defender-remove" {
-                elevated_powershell(&format!("Remove-MpPreference -ExclusionPath '{quoted}'"))?;
+                elevated_powershell(&format!("Remove-MpPreference -ExclusionPath ({path})"))?;
                 Ok("Defender exclusion removed: Windows Defender scans the shader cache again.".into())
             } else {
-                elevated_powershell(&format!("Add-MpPreference -ExclusionPath '{quoted}'"))?;
+                elevated_powershell(&format!("Add-MpPreference -ExclusionPath ({path})"))?;
                 Ok("Defender exclusion added for the shader cache folder.".into())
             }
         }
@@ -1209,6 +1251,19 @@ mod tests {
         for not_full in ["cache", r"D:\Games\..\", ""] {
             assert_eq!(target(not_full), Err("it is not a full folder path"), "{not_full}");
         }
+    }
+
+    #[test]
+    fn base64_matches_the_standard() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64("O\u{2019}Connor".as_bytes()), "T+KAmUNvbm5vcg==");
+        // Only base64 characters reach the script, whatever the path holds.
+        let expr = ps_string("C:\\Users\\O\u{2019}Connor\\it's'; Write-Output pwned");
+        assert!(!expr.contains('\u{2019}') && !expr.contains("pwned"), "{expr}");
     }
 
     #[test]
