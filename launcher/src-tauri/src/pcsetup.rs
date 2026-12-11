@@ -697,27 +697,59 @@ fn defender_state(cache_dir: &Path) -> Defender {
     parse_defender(&text, cache_dir)
 }
 
-/// A Windows path without case, with backslashes, no trailing slash and no
-/// `\\?\` / `\\.\` device prefix.
-fn norm_dir(p: &str) -> String {
-    let p = p.trim().replace('/', "\\").to_lowercase();
-    let p = if let Some(rest) = p.strip_prefix(r"\\?\unc\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = p.strip_prefix(r"\\?\").or_else(|| p.strip_prefix(r"\\.\")) {
-        rest.to_owned()
+/// `p` as one canonical Windows spelling, case kept: backslashes, no device
+/// prefix (`\\?\`, `\\.\`), no empty or `.` components, no trailing dots or
+/// spaces on a component (Windows ignores them) and no trailing slash, except
+/// a drive root's (`D:\`). `None` when it is no full path (relative, `..`).
+fn clean_dir(p: &str) -> Option<String> {
+    let p = p.trim().replace('/', "\\");
+    let upper = p.to_ascii_uppercase();
+    let (unc, rest) = if upper.starts_with(r"\\?\UNC\") {
+        (true, &p[8..])
+    } else if upper.starts_with(r"\\?\") || upper.starts_with(r"\\.\") {
+        (false, &p[4..])
+    } else if let Some(rest) = p.strip_prefix(r"\\") {
+        (true, rest)
     } else {
-        p.clone()
+        (false, p.as_str())
     };
-    p.trim_end_matches('\\').to_owned()
+    let mut parts = Vec::new();
+    for part in rest.split('\\').filter(|s| !s.is_empty()) {
+        match part {
+            "." => continue,
+            ".." => return None,
+            _ => {}
+        }
+        let part = part.trim_end_matches(['.', ' ']);
+        if part.is_empty() {
+            return None;
+        }
+        parts.push(part);
+    }
+    if unc {
+        return (!parts.is_empty()).then(|| format!(r"\\{}", parts.join("\\")));
+    }
+    let drive = parts.first()?;
+    if !(drive.len() == 2 && drive.as_bytes()[0].is_ascii_alphabetic() && drive.as_bytes()[1] == b':') {
+        return None;
+    }
+    Some(if parts.len() == 1 { format!(r"{drive}\") } else { parts.join("\\") })
 }
 
-/// Windows paths compare without case and with either slash.
+/// The key two Windows paths compare by: cleaned (or just trimmed when
+/// unclean), without case and without a trailing slash.
+fn dir_key(p: &str) -> String {
+    clean_dir(p).unwrap_or_else(|| p.trim().replace('/', "\\")).trim_end_matches('\\').to_lowercase()
+}
+
+/// Windows paths compare without case and with any spelling of the slashes.
 fn same_dir(a: &str, b: &str) -> bool {
-    norm_dir(a) == norm_dir(b)
+    dir_key(a) == dir_key(b)
 }
 
 /// Folders a Defender exclusion must never cover, from the environment:
-/// profile, AppData, Windows, Program Files and where downloads land.
+/// profile, AppData, Windows, Program Files and where downloads land, each
+/// also resolved (junctions, short names) when it exists.
 fn protected_dirs() -> Vec<String> {
     let mut dirs: Vec<String> = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "SystemRoot", "PUBLIC", "TEMP"]
         .iter()
@@ -726,29 +758,55 @@ fn protected_dirs() -> Vec<String> {
     if let Ok(home) = std::env::var("USERPROFILE") {
         dirs.extend(["Desktop", "Documents", "Downloads"].map(|d| format!("{home}\\{d}")));
     }
+    let resolved: Vec<String> = dirs.iter().filter_map(|d| fs::canonicalize(d).ok()).map(|c| c.to_string_lossy().into_owned()).collect();
+    dirs.extend(resolved);
     dirs
 }
 
-/// Why `dir` is no folder to exclude from Defender: not a full path, a
+/// Characters Defender reads as wildcards (`*`, `?`) or variables (`%`) in
+/// an exclusion path, and others no folder name has.
+const NOT_IN_EXCLUSION: &[char] = &['*', '?', '%', '<', '>', '|', '"'];
+
+/// Why the cleaned path `dir` is no folder to exclude from Defender: a
 /// drive or share root, or a folder holding (or being) one of `protected`.
-/// The cache folder is user-editable, and an exclusion covers everything
-/// below it.
 fn too_broad_for_exclusion(dir: &str, protected: &[String]) -> Option<&'static str> {
-    let d = norm_dir(dir);
-    let bytes = d.as_bytes();
-    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    let unc = d.starts_with("\\\\");
-    if !((drive && (bytes.len() == 2 || bytes[2] == b'\\')) || unc) || d.split('\\').any(|s| s == ".." || s == ".") {
-        return Some("it is not a full folder path");
-    }
-    if (drive && bytes.len() == 2) || (unc && d.trim_start_matches('\\').split('\\').count() <= 2) {
+    let d = dir_key(dir);
+    let unc = d.starts_with(r"\\");
+    let is_drive = d.len() == 2 && d.ends_with(':');
+    if is_drive || (unc && d[2..].split('\\').count() <= 2) {
         return Some("it is a whole drive");
     }
     let covers = |p: &String| {
-        let p = norm_dir(p);
+        let p = dir_key(p);
         !p.is_empty() && (p == d || p.starts_with(&format!("{d}\\")))
     };
     protected.iter().any(covers).then_some("it is (or contains) a Windows, profile or download folder")
+}
+
+/// The folder to exclude for the cache folder `dir`, as Windows resolves it
+/// (junctions, short names) when it exists, or the reason not to: the cache
+/// folder is user-editable, and an exclusion covers everything below it.
+/// Both the spelling given and the resolved folder must pass.
+fn exclusion_target(dir: &Path, protected: &[String]) -> Result<String, &'static str> {
+    const WILD: &str = "it contains wildcard or variable characters (* ? %)";
+    // Checked after cleaning: the `\\?\` device prefix has a `?` of its own.
+    let raw = dir.to_string_lossy();
+    let given = match clean_dir(&raw) {
+        Some(given) if given.contains(NOT_IN_EXCLUSION) => return Err(WILD),
+        Some(given) => given,
+        None if raw.contains(NOT_IN_EXCLUSION) => return Err(WILD),
+        None => return Err("it is not a full folder path"),
+    };
+    let resolved = fs::canonicalize(dir).ok().and_then(|c| clean_dir(&c.to_string_lossy())).unwrap_or_else(|| given.clone());
+    if resolved.contains(NOT_IN_EXCLUSION) {
+        return Err(WILD);
+    }
+    for path in [&given, &resolved] {
+        if let Some(reason) = too_broad_for_exclusion(path, protected) {
+            return Err(reason);
+        }
+    }
+    Ok(resolved)
 }
 
 fn parse_defender(text: &str, cache_dir: &Path) -> Defender {
@@ -777,19 +835,24 @@ fn check_defender(cache_dir: &Path) -> Option<Check> {
         return None;
     }
     let title = "Defender exclusion (optional)";
-    let shown = cache_dir.display();
-    if let Some(reason) = too_broad_for_exclusion(&cache_dir.to_string_lossy(), &protected_dirs()) {
-        return Some(Check::new(
-            "defender",
-            title,
-            Status::Info,
-            format!("Not offered for the shader cache folder {shown}: {reason}. Set the cache to a folder of its own to use it."),
-        ));
-    }
+    let shown = match exclusion_target(cache_dir, &protected_dirs()) {
+        Ok(target) => target,
+        Err(reason) => {
+            return Some(Check::new(
+                "defender",
+                title,
+                Status::Info,
+                format!(
+                    "Not offered for the shader cache folder {}: {reason}. Set the cache to a folder of its own to use it.",
+                    cache_dir.display()
+                ),
+            ));
+        }
+    };
     let why = format!(
         "The first start writes about 75,000 small shader files (2.5 GB); Defender scans each one, costing a few percent of CPU while it compiles. Only this folder would be excluded: {shown} (compiled shader data, no programs)."
     );
-    match defender_state(cache_dir) {
+    match defender_state(Path::new(&shown)) {
         Defender::Inactive => None,
         Defender::Excluded => {
             let mut check = Check::new(
@@ -900,10 +963,12 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             if dir.as_os_str().is_empty() {
                 bail!("No shader cache folder is set.");
             }
-            if let Some(reason) = too_broad_for_exclusion(&dir.to_string_lossy(), &protected_dirs()) {
-                bail!("Not changing a Defender exclusion for {}: {reason}.", dir.display());
-            }
-            let quoted = dir.to_string_lossy().replace('\'', "''");
+            // The checked, resolved folder is the one changed.
+            let target = match exclusion_target(dir, &protected_dirs()) {
+                Ok(target) => target,
+                Err(reason) => bail!("Not changing a Defender exclusion for {}: {reason}.", dir.display()),
+            };
+            let quoted = target.replace('\'', "''");
             if id == "defender-remove" {
                 elevated_powershell(&format!("Remove-MpPreference -ExclusionPath '{quoted}'"))?;
                 Ok("Defender exclusion removed: Windows Defender scans the shader cache again.".into())
@@ -1108,27 +1173,42 @@ mod tests {
     }
 
     #[test]
+    fn paths_are_cleaned_to_one_spelling() {
+        assert_eq!(clean_dir(r"C:\Users\\a\.\cache\").as_deref(), Some(r"C:\Users\a\cache"));
+        assert_eq!(clean_dir(r"C:/Users/a. /cache").as_deref(), Some(r"C:\Users\a\cache"));
+        assert_eq!(clean_dir(r"\\?\D:\x").as_deref(), Some(r"D:\x"));
+        assert_eq!(clean_dir(r"\\?\UNC\nas\share\x").as_deref(), Some(r"\\nas\share\x"));
+        assert_eq!(clean_dir("d:").as_deref(), Some(r"d:\"));
+        assert_eq!(clean_dir(r"D:\\").as_deref(), Some(r"D:\"));
+        assert_eq!(clean_dir("cache"), None);
+        assert_eq!(clean_dir(r"D:\Games\..\x"), None);
+        assert_eq!(clean_dir(r"D:\..."), None);
+        assert_eq!(clean_dir(""), None);
+    }
+
+    #[test]
     fn broad_folders_are_never_excluded() {
         let protected = [r"C:\Users\a".to_owned(), r"C:\Users\a\AppData\Roaming".to_owned(), r"C:\Users\a\Downloads".to_owned(), r"C:\Windows".to_owned()];
-        let broad = |d: &str| too_broad_for_exclusion(d, &protected);
-        assert_eq!(broad(r"C:\Users\a\AppData\Roaming\app.skuza.vodka\cache"), None);
-        assert_eq!(broad(r"D:\Games\vodka-cache"), None);
-        assert_eq!(broad(r"\\nas\share\cache"), None);
-        assert_eq!(broad(r"D:\"), Some("it is a whole drive"));
-        assert_eq!(broad("d:"), Some("it is a whole drive"));
-        assert_eq!(broad("D:/"), Some("it is a whole drive"));
-        assert_eq!(broad(r"\\nas\share"), Some("it is a whole drive"));
-        assert_eq!(broad(r"\\?\D:\"), Some("it is a whole drive"));
-        assert_eq!(broad(r"\\?\UNC\nas\share"), Some("it is a whole drive"));
-        assert!(broad(r"\\?\C:\Windows").is_some());
-        assert!(broad(r"C:\Users").is_some(), "holds the profile");
-        assert!(broad(r"c:\users\A\").is_some(), "is the profile");
-        assert!(broad(r"C:\Users\a\AppData\Roaming").is_some());
-        assert!(broad(r"C:\Users\a\Downloads").is_some());
-        assert!(broad(r"C:\Windows").is_some());
-        assert!(broad("cache").is_some(), "relative");
-        assert!(broad(r"D:\Games\..\").is_some());
-        assert!(broad("").is_some());
+        let target = |d: &str| exclusion_target(Path::new(d), &protected);
+        assert_eq!(target(r"C:\Users\a\AppData\Roaming\app.skuza.vodka\cache").as_deref(), Ok(r"C:\Users\a\AppData\Roaming\app.skuza.vodka\cache"));
+        assert_eq!(target(r"D:\Games\\vodka-cache\").as_deref(), Ok(r"D:\Games\vodka-cache"));
+        // Shares: string checks only, resolving would touch the network.
+        let unc = |d: &str| too_broad_for_exclusion(&clean_dir(d).unwrap(), &protected);
+        assert_eq!(unc(r"\\nas\share\cache"), None);
+        assert_eq!(unc(r"\\nas\share"), Some("it is a whole drive"));
+        assert_eq!(unc(r"\\?\UNC\nas\share\"), Some("it is a whole drive"));
+        for whole in [r"D:\", "d:", "D:/", r"D:\\", r"\\?\D:\"] {
+            assert_eq!(target(whole), Err("it is a whole drive"), "{whole}");
+        }
+        for p in [r"C:\Users", r"c:\users\A\", r"C:\Users\\a", r"C:\Users\a.", r"C:\Users\.\a", r"C:\Users\a\AppData\Roaming", r"C:\Users\a\Downloads", r"C:\Windows", r"\\?\C:\Windows"] {
+            assert!(target(p).is_err(), "{p}");
+        }
+        for wild in [r"C:\*", r"C:\Win*", r"C:\Window?", r"%windir%", r"C:\Users\%USERNAME%"] {
+            assert_eq!(target(wild), Err("it contains wildcard or variable characters (* ? %)"), "{wild}");
+        }
+        for not_full in ["cache", r"D:\Games\..\", ""] {
+            assert_eq!(target(not_full), Err("it is not a full folder path"), "{not_full}");
+        }
     }
 
     #[test]
