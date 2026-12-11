@@ -691,7 +691,9 @@ fn defender_state(cache_dir: &Path) -> Defender {
 }
 
 fn same_dir(a: &str, b: &str) -> bool {
-    a.trim().trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.trim().trim_end_matches(['\\', '/']))
+    let a = a.replace('/', "\\");
+    let b = b.replace('/', "\\");
+    a.trim().trim_end_matches('\\').eq_ignore_ascii_case(b.trim().trim_end_matches('\\'))
 }
 
 fn parse_defender(text: &str, cache_dir: &Path) -> Defender {
