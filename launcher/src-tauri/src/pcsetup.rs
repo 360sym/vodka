@@ -42,11 +42,14 @@ pub struct Check {
     pub admin: bool,
     /// The fix takes effect after a restart of Windows.
     pub reboot: bool,
+    /// The id to pass to [`apply`] when it is not the check's own id (a
+    /// check whose button does different things in different states).
+    pub action: Option<&'static str>,
 }
 
 impl Check {
     fn new(id: &'static str, title: &'static str, status: Status, detail: impl Into<String>) -> Self {
-        Self { id, title, status, detail: detail.into(), fix: None, admin: false, reboot: false }
+        Self { id, title, status, detail: detail.into(), fix: None, admin: false, reboot: false, action: None }
     }
     fn fix(mut self, label: &'static str, admin: bool, reboot: bool) -> Self {
         if self.status != Status::Ok {
@@ -681,19 +684,23 @@ enum Defender {
 
 /// Reads Defender's state with one unelevated PowerShell: `rtp=`/`mode=`
 /// lines from `Get-MpComputerStatus`, then one `excl=` line per excluded path
-/// (or `excl=N/A: Must be an administrator…` when not elevated).
+/// (`excl=N/A: Must be an administrator…` when not elevated, `excl=N/A` when
+/// the preferences cannot be read at all).
 fn defender_state(cache_dir: &Path) -> Defender {
-    // No double quotes: they would need escaping on the command line.
-    let script = "try { $s = Get-MpComputerStatus -ErrorAction Stop; 'rtp=' + $s.RealTimeProtectionEnabled; 'mode=' + $s.AMRunningMode } catch { 'rtp=none' }; \
+    // UTF-8 output: `run` decodes it as UTF-8, and the console code page would
+    // garble paths with non-ASCII user names. No double quotes: they would
+    // need escaping on the command line.
+    let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                  try { $s = Get-MpComputerStatus -ErrorAction Stop; 'rtp=' + $s.RealTimeProtectionEnabled; 'mode=' + $s.AMRunningMode } catch { 'rtp=none' }; \
                   try { (Get-MpPreference -ErrorAction Stop).ExclusionPath | ForEach-Object { 'excl=' + $_ } } catch { 'excl=N/A' }";
     let text = run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script]).unwrap_or_default();
     parse_defender(&text, cache_dir)
 }
 
+/// Windows paths compare without case and with either slash.
 fn same_dir(a: &str, b: &str) -> bool {
-    let a = a.replace('/', "\\");
-    let b = b.replace('/', "\\");
-    a.trim().trim_end_matches('\\').eq_ignore_ascii_case(b.trim().trim_end_matches('\\'))
+    let norm = |p: &str| p.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    norm(a) == norm(b)
 }
 
 fn parse_defender(text: &str, cache_dir: &Path) -> Defender {
@@ -734,21 +741,24 @@ fn check_defender(cache_dir: &Path) -> Option<Check> {
             );
             check.fix = Some("Remove Defender exclusion");
             check.admin = true;
+            check.action = Some("defender-remove");
             Some(check)
         }
-        Defender::Scanned => Some(
-            Check::new("defender", title, Status::Info, format!("Windows Defender scans the shader cache folder. {why}"))
-                .fix("Add Defender exclusion", true, false),
-        ),
-        Defender::Unknown => Some(
-            Check::new(
+        Defender::Scanned => Some(Check {
+            action: Some("defender-add"),
+            ..Check::new("defender", title, Status::Info, format!("Windows Defender scans the shader cache folder. {why}"))
+                .fix("Add Defender exclusion", true, false)
+        }),
+        Defender::Unknown => Some(Check {
+            action: Some("defender-add"),
+            ..Check::new(
                 "defender",
                 title,
                 Status::Info,
                 format!("{why} (Windows shows exclusions only to administrators, so it may already be added.)"),
             )
-            .fix("Add Defender exclusion", true, false),
-        ),
+            .fix("Add Defender exclusion", true, false)
+        }),
     }
 }
 
@@ -824,13 +834,15 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 ))
             }
         }
-        "defender" => {
+        // The button names the operation: the state may have changed since it
+        // was shown, and both operations are harmless to repeat.
+        "defender-add" | "defender-remove" => {
             let dir = &config.paths.cache_dir;
             if dir.as_os_str().is_empty() {
                 bail!("No shader cache folder is set.");
             }
             let quoted = dir.to_string_lossy().replace('\'', "''");
-            if defender_state(dir) == Defender::Excluded {
+            if id == "defender-remove" {
                 elevated_powershell(&format!("Remove-MpPreference -ExclusionPath '{quoted}'"))?;
                 Ok("Defender exclusion removed: Windows Defender scans the shader cache again.".into())
             } else {
@@ -1024,6 +1036,21 @@ mod tests {
             parse_defender("rtp=True\r\nmode=\r\nexcl=D:\\x\r\nexcl=c:\\users\\A\\AppData\\Roaming\\app.skuza.vodka\\cache\\\r\n", dir),
             Defender::Excluded
         );
+        // Get-MpPreference failed: unknown, not "scanned".
+        assert_eq!(parse_defender("rtp=True\r\nmode=Normal\r\nexcl=N/A\r\n", dir), Defender::Unknown);
+        // Either slash, and non-ASCII user names in any case.
+        assert_eq!(parse_defender("rtp=True\r\nmode=Normal\r\nexcl=C:/Users/a/AppData/Roaming/app.skuza.vodka/cache/\r\n", dir), Defender::Excluded);
+        let jorg = Path::new(r"C:\Users\Jörg\cache");
+        assert_eq!(parse_defender("rtp=True\r\nmode=Normal\r\nexcl=c:\\users\\JÖRG\\cache\r\n", jorg), Defender::Excluded);
+        assert_eq!(parse_defender("rtp=True\r\nmode=Normal\r\nexcl=C:\\Users\\Jorg\\cache\r\n", jorg), Defender::Scanned);
+    }
+
+    #[test]
+    fn defender_buttons_name_their_operation() {
+        let mut cfg = Config::default();
+        cfg.paths.cache_dir = PathBuf::new();
+        assert!(apply("defender-add", &cfg, Path::new(".")).is_err());
+        assert!(apply("defender", &cfg, Path::new(".")).is_err());
     }
 
     #[test]

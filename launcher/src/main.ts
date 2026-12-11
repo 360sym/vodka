@@ -3382,7 +3382,8 @@ async function applySetupFix(id: string): Promise<boolean> {
     } else if (id === 'driver') {
       await invoke<void>('open_link', { name: 'nvidia-driver' })
     } else {
-      setupResults[id] = await invoke<string>('pc_fix', { config, id })
+      const action = setupChecks.find(c => c.id === id)?.action ?? id
+      setupResults[id] = await invoke<string>('pc_fix', { config, id: action })
     }
     return true
   } catch (error) {
