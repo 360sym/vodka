@@ -786,6 +786,18 @@ fn protected_dirs() -> Vec<String> {
     dirs
 }
 
+/// Folders nothing below may be excluded either: Windows and Program Files
+/// hold programs (unlike AppData and ProgramData, where per-app caches live).
+fn system_dirs() -> Vec<String> {
+    let mut dirs: Vec<String> = ["SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .collect();
+    let resolved: Vec<String> = dirs.iter().filter_map(|d| fs::canonicalize(d).ok()).map(|c| c.to_string_lossy().into_owned()).collect();
+    dirs.extend(resolved);
+    dirs
+}
+
 /// Where Windows keeps the user's Desktop, Documents, Pictures, Music,
 /// Videos and Downloads now: each can be moved (e.g. to `D:\Downloads`)
 /// without a link at its old place. Asked of Windows itself (the shell's
@@ -809,8 +821,9 @@ fn known_folders() -> Vec<String> {
 const NOT_IN_EXCLUSION: &[char] = &['*', '?', '%', '<', '>', '|', '"'];
 
 /// Why the cleaned path `dir` is no folder to exclude from Defender: a
-/// drive or share root, or a folder holding (or being) one of `protected`.
-fn too_broad_for_exclusion(dir: &str, protected: &[String]) -> Option<&'static str> {
+/// drive or share root, a folder holding (or being) one of `protected`, or
+/// one inside `system`.
+fn too_broad_for_exclusion(dir: &str, protected: &[String], system: &[String]) -> Option<&'static str> {
     let d = dir_key(dir);
     let unc = d.starts_with(r"\\");
     let is_drive = d.len() == 2 && d.ends_with(':');
@@ -821,14 +834,21 @@ fn too_broad_for_exclusion(dir: &str, protected: &[String]) -> Option<&'static s
         let p = dir_key(p);
         !p.is_empty() && (p == d || p.starts_with(&format!("{d}\\")))
     };
-    protected.iter().any(covers).then_some("it is (or contains) a Windows, profile or download folder")
+    if protected.iter().any(covers) {
+        return Some("it is (or contains) a Windows, profile or download folder");
+    }
+    let inside = |p: &String| {
+        let p = dir_key(p);
+        !p.is_empty() && (p == d || d.starts_with(&format!("{p}\\")))
+    };
+    system.iter().any(inside).then_some("it is inside the Windows or Program Files folder")
 }
 
 /// The folder to exclude for the cache folder `dir`, as Windows resolves it
 /// (junctions, short names) when it exists, or the reason not to: the cache
 /// folder is user-editable, and an exclusion covers everything below it.
 /// Both the spelling given and the resolved folder must pass.
-fn exclusion_target(dir: &Path, protected: &[String]) -> Result<String, &'static str> {
+fn exclusion_target(dir: &Path, protected: &[String], system: &[String]) -> Result<String, &'static str> {
     const WILD: &str = "it contains wildcard or variable characters (* ? %)";
     // Checked after cleaning: the `\\?\` device prefix has a `?` of its own.
     let raw = dir.to_string_lossy();
@@ -843,7 +863,7 @@ fn exclusion_target(dir: &Path, protected: &[String]) -> Result<String, &'static
         return Err(WILD);
     }
     for path in [&given, &resolved] {
-        if let Some(reason) = too_broad_for_exclusion(path, protected) {
+        if let Some(reason) = too_broad_for_exclusion(path, protected, system) {
             return Err(reason);
         }
     }
@@ -876,7 +896,7 @@ fn check_defender(cache_dir: &Path) -> Option<Check> {
         return None;
     }
     let title = "Defender exclusion (optional)";
-    let shown = match exclusion_target(cache_dir, &protected_dirs()) {
+    let shown = match exclusion_target(cache_dir, &protected_dirs(), &system_dirs()) {
         Ok(target) => target,
         Err(reason) => {
             return Some(Check::new(
@@ -1005,7 +1025,7 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 bail!("No shader cache folder is set.");
             }
             // The checked, resolved folder is the one changed.
-            let target = match exclusion_target(dir, &protected_dirs()) {
+            let target = match exclusion_target(dir, &protected_dirs(), &system_dirs()) {
                 Ok(target) => target,
                 Err(reason) => bail!("Not changing a Defender exclusion for {}: {reason}.", dir.display()),
             };
@@ -1231,11 +1251,12 @@ mod tests {
     #[test]
     fn broad_folders_are_never_excluded() {
         let protected = [r"C:\Users\a".to_owned(), r"C:\Users\a\AppData\Roaming".to_owned(), r"C:\Users\a\Downloads".to_owned(), r"C:\Windows".to_owned()];
-        let target = |d: &str| exclusion_target(Path::new(d), &protected);
+        let system = [r"C:\Windows".to_owned(), r"C:\Program Files".to_owned()];
+        let target = |d: &str| exclusion_target(Path::new(d), &protected, &system);
         assert_eq!(target(r"C:\Users\a\AppData\Roaming\app.skuza.vodka\cache").as_deref(), Ok(r"C:\Users\a\AppData\Roaming\app.skuza.vodka\cache"));
         assert_eq!(target(r"D:\Games\\vodka-cache\").as_deref(), Ok(r"D:\Games\vodka-cache"));
         // Shares: string checks only, resolving would touch the network.
-        let unc = |d: &str| too_broad_for_exclusion(&clean_dir(d).unwrap(), &protected);
+        let unc = |d: &str| too_broad_for_exclusion(&clean_dir(d).unwrap(), &protected, &system);
         assert_eq!(unc(r"\\nas\share\cache"), None);
         assert_eq!(unc(r"\\nas\share"), Some("it is a whole drive"));
         assert_eq!(unc(r"\\?\UNC\nas\share\"), Some("it is a whole drive"));
@@ -1245,6 +1266,12 @@ mod tests {
         for p in [r"C:\Users", r"c:\users\A\", r"C:\Users\\a", r"C:\Users\a.", r"C:\Users\.\a", r"C:\Users\a\AppData\Roaming", r"C:\Users\a\Downloads", r"C:\Windows", r"\\?\C:\Windows"] {
             assert!(target(p).is_err(), "{p}");
         }
+        for inside in [r"C:\Windows\System32", r"C:\Program Files\Windows Defender", r"c:\program files\vodka\cache"] {
+            assert_eq!(target(inside), Err("it is inside the Windows or Program Files folder"), "{inside}");
+        }
+        // Per-app caches under AppData and ProgramData stay allowed.
+        assert!(target(r"C:\ProgramData\vodka\cache").is_ok());
+        assert!(target(r"C:\Program Files Cache\vodka").is_ok(), "only a prefix of the name");
         for wild in [r"C:\*", r"C:\Win*", r"C:\Window?", r"%windir%", r"C:\Users\%USERNAME%"] {
             assert_eq!(target(wild), Err("it contains wildcard or variable characters (* ? %)"), "{wild}");
         }
