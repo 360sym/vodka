@@ -666,6 +666,90 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     Check::new("memory", title, status, notes.join(" "))
 }
 
+/// What Windows Defender says about the shader cache folder.
+#[derive(Debug, PartialEq, Eq)]
+enum Defender {
+    /// Real-time protection is off, or another antivirus is in charge.
+    Inactive,
+    /// The cache folder is in Defender's exclusions.
+    Excluded,
+    /// Defender scans it.
+    Scanned,
+    /// Defender is on, but only administrators may list exclusions.
+    Unknown,
+}
+
+/// Reads Defender's state with one unelevated PowerShell: `rtp=`/`mode=`
+/// lines from `Get-MpComputerStatus`, then one `excl=` line per excluded path
+/// (or `excl=N/A: Must be an administrator…` when not elevated).
+fn defender_state(cache_dir: &Path) -> Defender {
+    // No double quotes: they would need escaping on the command line.
+    let script = "try { $s = Get-MpComputerStatus -ErrorAction Stop; 'rtp=' + $s.RealTimeProtectionEnabled; 'mode=' + $s.AMRunningMode } catch { 'rtp=none' }; \
+                  try { (Get-MpPreference -ErrorAction Stop).ExclusionPath | ForEach-Object { 'excl=' + $_ } } catch {}";
+    let text = run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script]).unwrap_or_default();
+    parse_defender(&text, cache_dir)
+}
+
+fn same_dir(a: &str, b: &str) -> bool {
+    a.trim().trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.trim().trim_end_matches(['\\', '/']))
+}
+
+fn parse_defender(text: &str, cache_dir: &Path) -> Defender {
+    let field = |key: &str| text.lines().find_map(|l| l.trim().strip_prefix(key).map(str::trim));
+    let active = field("rtp=").is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        && field("mode=").is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("normal"));
+    if !active {
+        return Defender::Inactive;
+    }
+    let dir = cache_dir.to_string_lossy();
+    let excluded: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("excl=")).collect();
+    if excluded.iter().any(|e| e.starts_with("N/A")) {
+        Defender::Unknown
+    } else if excluded.iter().any(|e| same_dir(e, &dir)) {
+        Defender::Excluded
+    } else {
+        Defender::Scanned
+    }
+}
+
+/// Optional: excluding the compiled pipeline cache from real-time scanning,
+/// which saves a few percent of CPU while the first start writes ~75,000
+/// files. Never part of "apply all": the user decides.
+fn check_defender(cache_dir: &Path) -> Option<Check> {
+    if cache_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let title = "Defender exclusion (optional)";
+    let why = "The first start writes about 75,000 small shader files (2.5 GB); Defender scans each one, costing a few percent of CPU while it compiles. Only the shader cache folder is excluded: it holds compiled shader data, no programs.";
+    match defender_state(cache_dir) {
+        Defender::Inactive => None,
+        Defender::Excluded => {
+            let mut check = Check::new(
+                "defender",
+                title,
+                Status::Ok,
+                format!("Windows Defender skips the shader cache folder ({}).", cache_dir.display()),
+            );
+            check.fix = Some("Remove Defender exclusion");
+            check.admin = true;
+            Some(check)
+        }
+        Defender::Scanned => Some(
+            Check::new("defender", title, Status::Info, format!("Windows Defender scans the shader cache folder. {why}"))
+                .fix("Add Defender exclusion", true, false),
+        ),
+        Defender::Unknown => Some(
+            Check::new(
+                "defender",
+                title,
+                Status::Info,
+                format!("{why} (Windows shows exclusions only to administrators, so it may already be added.)"),
+            )
+            .fix("Add Defender exclusion", true, false),
+        ),
+    }
+}
+
 /// Every check, for the launcher's config and the settings it read.
 pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
@@ -683,6 +767,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
+    checks.extend(check_defender(&config.paths.cache_dir));
     checks
 }
 
@@ -735,6 +820,20 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 Ok(format!(
                     "Removed {removed} foreign file(s) from shader-replace. Run Prepare Shaders once if needed."
                 ))
+            }
+        }
+        "defender" => {
+            let dir = &config.paths.cache_dir;
+            if dir.as_os_str().is_empty() {
+                bail!("No shader cache folder is set.");
+            }
+            let quoted = dir.to_string_lossy().replace('\'', "''");
+            if defender_state(dir) == Defender::Excluded {
+                elevated_powershell(&format!("Remove-MpPreference -ExclusionPath '{quoted}'"))?;
+                Ok("Defender exclusion removed: Windows Defender scans the shader cache again.".into())
+            } else {
+                elevated_powershell(&format!("Add-MpPreference -ExclusionPath '{quoted}'"))?;
+                Ok("Defender exclusion added for the shader cache folder.".into())
             }
         }
         other => bail!("Nothing to apply for {other}"),
@@ -906,6 +1005,23 @@ mod tests {
         assert_eq!(dword("0x2"), Some(2));
         let text = "    F:\\Games\\vodka.exe    REG_SZ    GpuPreference=2;\r\n";
         assert_eq!(parse_reg_value(text, "F:\\Games\\vodka.exe").as_deref(), Some("GpuPreference=2;"));
+    }
+
+    #[test]
+    fn defender_output_is_read() {
+        let dir = Path::new(r"C:\Users\a\AppData\Roaming\app.skuza.vodka\cache");
+        assert_eq!(parse_defender("rtp=none\r\n", dir), Defender::Inactive);
+        assert_eq!(parse_defender("rtp=True\r\nmode=Passive Mode\r\n", dir), Defender::Inactive);
+        assert_eq!(parse_defender("rtp=False\r\nmode=Normal\r\n", dir), Defender::Inactive);
+        assert_eq!(parse_defender("rtp=True\r\nmode=Normal\r\n", dir), Defender::Scanned);
+        assert_eq!(
+            parse_defender("rtp=True\r\nmode=Normal\r\nexcl=N/A: Must be an administrator to view exclusions\r\n", dir),
+            Defender::Unknown
+        );
+        assert_eq!(
+            parse_defender("rtp=True\r\nmode=\r\nexcl=D:\\x\r\nexcl=c:\\users\\A\\AppData\\Roaming\\app.skuza.vodka\\cache\\\r\n", dir),
+            Defender::Excluded
+        );
     }
 
     #[test]
